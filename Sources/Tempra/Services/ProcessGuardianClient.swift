@@ -606,9 +606,9 @@ actor ProcessGuardianClient {
         automaticResumeIntervals = intervalsByProcess
     }
 
-    func synchronize(_ processes: Set<ProcessIdentity>) async throws {
+    func synchronize(_ processes: Set<ProcessIdentity>) async throws -> Set<ProcessIdentity> {
         guard protectionState.requiresSynchronization(with: processes) else {
-            return
+            return []
         }
         let knownProcesses = processes
             .union(protectionState.protectedProcesses)
@@ -623,6 +623,7 @@ actor ProcessGuardianClient {
         automaticResumeIntervals = automaticResumeIntervals.filter {
             protectionState.protectedProcesses.contains($0.key)
         }
+        return mapped.stale
     }
 
     func disarm() async throws {

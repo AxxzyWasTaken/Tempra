@@ -640,7 +640,7 @@ private actor SuspensionTestProcessCrashWatchdog:
         _ intervalsByProcess: [ProcessIdentity: TimeInterval]
     ) {}
 
-    func synchronize(_ processes: Set<ProcessIdentity>) {}
+    func synchronize(_ processes: Set<ProcessIdentity>) -> Set<ProcessIdentity> { [] }
 
     func disarm() {}
 }

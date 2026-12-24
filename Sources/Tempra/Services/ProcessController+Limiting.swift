@@ -326,7 +326,7 @@ extension ProcessController {
             return
         }
 
-        if var stoppedRuntime = limitRuntimes[identifier],
+        if let stoppedRuntime = limitRuntimes[identifier],
            stoppedRuntime.phase == .stopped {
             let guardianControlsPulse = crashWatchdog.controlsLimitPulseCadence
                 && stoppedRuntime.processIdentities.allSatisfy {
@@ -354,23 +354,25 @@ extension ProcessController {
                 return
             }
 
+            guard var resumedRuntime = limitRuntimes[identifier],
+                  resumedRuntime.generation == stoppedRuntime.generation else { return }
             let period = ProcessControlMath.controlPeriod(
-                usage: stoppedRuntime.lastMeasuredCPUPercent ?? 0,
-                previousDutyFactor: stoppedRuntime.dutyFactor
+                usage: resumedRuntime.lastMeasuredCPUPercent ?? 0,
+                previousDutyFactor: resumedRuntime.dutyFactor
             )
             let elapsed = max(
                 0,
                 ProcessControlMath.timeInterval(
-                    stoppedRuntime.lastAccountingAt.duration(to: clock.now())
+                    resumedRuntime.lastAccountingAt.duration(to: clock.now())
                 )
             )
-            stoppedRuntime.phase = .running
-            stoppedRuntime.runStartedAt = clock.now()
-            stoppedRuntime.stoppedAt = nil
-            limitRuntimes[identifier] = stoppedRuntime
+            resumedRuntime.phase = .running
+            resumedRuntime.runStartedAt = clock.now()
+            resumedRuntime.stoppedAt = nil
+            limitRuntimes[identifier] = resumedRuntime
             scheduleLimitObservation(
                 for: identifier,
-                runtime: stoppedRuntime,
+                runtime: resumedRuntime,
                 limitPercent: limitPercent,
                 now: clock.now(),
                 after: max(0.001, period - elapsed)
@@ -383,7 +385,7 @@ extension ProcessController {
         }
 
         let existingRuntime = limitRuntimes[identifier]
-        var runtime = LimitRuntime.advancing(
+        let runtime = LimitRuntime.advancing(
             existingRuntime,
             to: now,
             cpuNanoseconds: nowCPU,
@@ -583,14 +585,17 @@ extension ProcessController {
             return
         }
 
+        // Synchronization may have pruned part or all of the original runtime.
+        guard var stoppedRuntime = limitRuntimes[identifier],
+              stoppedRuntime.generation == generation else { return }
         let stoppedAt = clock.now()
-        runtime.phase = .stopped
-        runtime.runStartedAt = nil
-        runtime.stoppedAt = stoppedAt
-        limitRuntimes[identifier] = runtime
+        stoppedRuntime.phase = .stopped
+        stoppedRuntime.runStartedAt = nil
+        stoppedRuntime.stoppedAt = stoppedAt
+        limitRuntimes[identifier] = stoppedRuntime
         scheduleLimitObservation(
             for: identifier,
-            runtime: runtime,
+            runtime: stoppedRuntime,
             limitPercent: limitPercent,
             now: stoppedAt,
             after: dutyFactor

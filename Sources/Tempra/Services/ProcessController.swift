@@ -1818,10 +1818,7 @@ actor ProcessController {
     ) async {
         restoreAutomaticResumeIntervals(change)
         do {
-            try await crashWatchdog.synchronizeAutomaticResume(
-                automaticResumeIntervals
-            )
-            try await crashWatchdog.synchronize(allWatchdogProtectedProcesses)
+            try await synchronizeWatchdog(allWatchdogProtectedProcesses)
         } catch {
             await markUnavailable(identifier, detail: error.localizedDescription)
         }
@@ -1837,6 +1834,57 @@ actor ProcessController {
             change.previousIntervals,
             uniquingKeysWith: { _, previousValue in previousValue }
         )
+    }
+
+    private func synchronizeWatchdog(_ processes: Set<ProcessIdentity>) async throws {
+        let stale = try await crashWatchdog.synchronize(processes)
+        // Between pulses a stale identity may have a deadline but no stopped entry.
+        discardStaleProcesses(stale)
+        try await crashWatchdog.synchronizeAutomaticResume(automaticResumeIntervals)
+    }
+
+    private func discardStaleProcesses(_ stale: Set<ProcessIdentity>) {
+        guard !stale.isEmpty else { return }
+        for process in stale {
+            automaticResumeIntervals.removeValue(forKey: process)
+            signalStoppedAt.removeValue(forKey: process)
+        }
+        func prune(_ entries: inout [String: Set<ProcessIdentity>]) {
+            for (identifier, processes) in entries where !processes.isDisjoint(with: stale) {
+                entries[identifier]?.subtract(stale)
+                if entries[identifier]?.isEmpty == true {
+                    entries.removeValue(forKey: identifier)
+                }
+            }
+        }
+        prune(&stoppedByTempra)
+        prune(&loweredByTempra)
+        prune(&limitPriorityProcesses)
+        prune(&limitPulseLoweredProcesses)
+
+        for (identifier, current) in limitRuntimes
+            where !current.processIdentities.isDisjoint(with: stale) {
+            var runtime = current
+            runtime.processIdentities.subtract(stale)
+            let deadline = limitDeadlines.remove(identifier: identifier)
+            limitSelections.removeValue(forKey: identifier)
+            if runtime.processIdentities.isEmpty {
+                limitRuntimes.removeValue(forKey: identifier)
+                limitPulseArbiter.release(identifier: identifier)
+                continue
+            }
+            limitRuntimes[identifier] = runtime
+            // Deadline validation compares the full set of identities.
+            if let deadline {
+                limitDeadlines.upsert(LimitDeadline(
+                    identifier: identifier,
+                    deadline: deadline.deadline,
+                    generation: deadline.generation,
+                    limitPercent: deadline.limitPercent,
+                    processIdentities: runtime.processIdentities
+                ))
+            }
+        }
     }
 
     func setStoppedProcesses(
@@ -1860,10 +1908,7 @@ actor ProcessController {
         }
 
         do {
-            try await crashWatchdog.synchronize(protectedProcesses)
-            try await crashWatchdog.synchronizeAutomaticResume(
-                automaticResumeIntervals
-            )
+            try await synchronizeWatchdog(protectedProcesses)
             return true
         } catch {
             guard workIsCurrent else { return false }

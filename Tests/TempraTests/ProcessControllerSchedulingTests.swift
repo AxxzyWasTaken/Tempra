@@ -37,6 +37,86 @@ struct ProcessControllerSchedulingTests {
         )
     }
 
+    @Test("Guardian synchronization drops an exited helper between pulses and keeps live deadlines")
+    func staleAutomaticResumeBetweenPulses() async throws {
+        let watchdog = RecordingProcessCrashWatchdog()
+        let controller = ProcessController(system: RecordingProcessSystem(), crashWatchdog: watchdog)
+        let helper = process(101)
+        let live = process(102)
+        let processes: Set<ProcessIdentity> = [helper, live]
+        #expect(await controller.prepareWatchdogToStop(processes, for: identifier))
+        let change = await controller.armWatchdogAutomaticResume(processes, for: identifier)
+        _ = try #require(change)
+        let interval = try #require(watchdog.automaticResumeInterval(for: live))
+
+        watchdog.reportStale([helper])
+        #expect(await controller.setStoppedProcesses([live], for: identifier))
+        #expect(await controller.automaticResumeIntervals == [live: interval])
+        #expect(!watchdog.isTracking(helper))
+        #expect(!watchdog.isAutomaticallyResuming(helper))
+
+        watchdog.reportStale([])
+        #expect(await controller.setStoppedProcesses([], for: identifier))
+        #expect(!watchdog.isTracking(helper))
+        #expect(watchdog.automaticResumeInterval(for: live) == interval)
+        #expect(await controller.currentSnapshot().statuses[identifier] != .unavailable)
+    }
+
+    @Test("Canceling an arm reconciles stale identities before restoring deadlines")
+    func cancelAutomaticResumeWithStaleHelper() async throws {
+        let watchdog = RecordingProcessCrashWatchdog()
+        let controller = ProcessController(system: RecordingProcessSystem(), crashWatchdog: watchdog)
+        let helper = process(103)
+        let live = process(104)
+        let processes: Set<ProcessIdentity> = [helper, live]
+        #expect(await controller.prepareWatchdogToStop(processes, for: identifier))
+        let initial = await controller.armWatchdogAutomaticResume(processes, for: identifier)
+        _ = try #require(initial)
+        let interval = try #require(watchdog.automaticResumeInterval(for: live))
+        let updated = await controller.armWatchdogAutomaticResume(
+            processes,
+            for: identifier,
+            automaticResumeAfter: interval + 1
+        )
+        let change = try #require(updated)
+        watchdog.reportStale([helper])
+        await controller.cancelWatchdogAutomaticResume(change, for: identifier)
+
+        #expect(await controller.automaticResumeIntervals == [live: interval])
+        #expect(watchdog.automaticResumeInterval(for: live) == interval)
+        #expect(!watchdog.isTracking(helper))
+        #expect(await controller.currentSnapshot().statuses[identifier] != .unavailable)
+    }
+
+    @Test("Guardian synchronization preserves live pulse state and prunes only stale members")
+    func synchronizeMixedLimitRuntime() async {
+        let watchdog = RecordingProcessCrashWatchdog()
+        let controller = ProcessController(system: RecordingProcessSystem(), crashWatchdog: watchdog)
+        let helper = process(105)
+        let live = process(106)
+        let processes: Set<ProcessIdentity> = [helper, live]
+        await controller.seedLimitPulse(processes, for: identifier)
+        #expect(await controller.setStoppedProcesses(processes, for: identifier))
+        #expect(await controller.stoppedByTempra[identifier] == processes)
+        #expect(await controller.limitRuntimes[identifier]?.processIdentities == processes)
+        #expect(watchdog.isTracking(live))
+        #expect(watchdog.isTracking(helper))
+
+        watchdog.reportStale([helper])
+        #expect(await controller.setStoppedProcesses([], for: "other.app"))
+        #expect(await controller.stoppedByTempra[identifier] == [live])
+        #expect(await controller.limitPriorityProcesses[identifier] == [live])
+        #expect(await controller.limitRuntimes[identifier]?.processIdentities == [live])
+        #expect(await controller.limitDeadlines.first?.processIdentities == [live])
+
+        watchdog.reportStale([live])
+        #expect(await controller.setStoppedProcesses([], for: "other.app"))
+        #expect(await controller.stoppedByTempra.isEmpty)
+        #expect(await controller.limitPriorityProcesses.isEmpty)
+        #expect(await controller.limitRuntimes.isEmpty)
+        #expect(await controller.limitDeadlines.first == nil)
+    }
+
     @Test("A Spotify-shaped group stops only its expensive renderer")
     func multiProcessLimitStopsOnlyExpensiveRenderer() async {
         let manualClock = ManualProcessControlClock()
@@ -3812,6 +3892,30 @@ struct ProcessControllerSchedulingTests {
     }
 }
 
+private extension ProcessController {
+    func seedLimitPulse(_ processes: Set<ProcessIdentity>, for identifier: String) {
+        let now = clock.now()
+        var runtime = LimitRuntime.advancing(
+            nil,
+            to: now,
+            cpuNanoseconds: 0,
+            sampledCPUPercent: 50,
+            limitPercent: 10,
+            processIdentities: processes
+        )
+        runtime.phase = .stopped
+        limitRuntimes[identifier] = runtime
+        limitPriorityProcesses[identifier] = processes
+        limitDeadlines.upsert(LimitDeadline(
+            identifier: identifier,
+            deadline: now,
+            generation: runtime.generation,
+            limitPercent: 10,
+            processIdentities: processes
+        ))
+    }
+}
+
 private enum RecordingWatchdogError: Error {
     case unavailable
 }
@@ -3835,7 +3939,7 @@ private actor SuspendedProcessCrashWatchdog: ProcessCrashWatchdogControlling {
         _ intervalsByProcess: [ProcessIdentity: TimeInterval]
     ) {}
 
-    func synchronize(_ processes: Set<ProcessIdentity>) {}
+    func synchronize(_ processes: Set<ProcessIdentity>) -> Set<ProcessIdentity> { [] }
     func disarm() {}
 
     func releasePreparation() {
@@ -3872,7 +3976,7 @@ private actor SuspendedAutomaticResumeProcessCrashWatchdog:
         _ intervalsByProcess: [ProcessIdentity: TimeInterval]
     ) {}
 
-    func synchronize(_ processes: Set<ProcessIdentity>) {}
+    func synchronize(_ processes: Set<ProcessIdentity>) -> Set<ProcessIdentity> { [] }
     func disarm() {}
 
     func releaseArm() {
@@ -3977,6 +4081,7 @@ private final class RecordingProcessCrashWatchdog: ProcessCrashWatchdogControlli
     private var trackedProcesses: Set<ProcessIdentity> = []
     private var automaticResumeProcesses: Set<ProcessIdentity> = []
     private var automaticResumeIntervals: [ProcessIdentity: TimeInterval] = [:]
+    private var staleProcesses: Set<ProcessIdentity> = []
     private var shouldFailPreparation = false
     private var preparationCalls = 0
     private var automaticResumeArmCalls = 0
@@ -4016,6 +4121,13 @@ private final class RecordingProcessCrashWatchdog: ProcessCrashWatchdogControlli
         withLock { automaticResumeIntervals[process] }
     }
 
+    func reportStale(_ processes: Set<ProcessIdentity>) {
+        withLock {
+            staleProcesses = processes
+            trackedProcesses.subtract(processes)
+        }
+    }
+
     func failPreparation() {
         withLock {
             shouldFailPreparation = true
@@ -4048,20 +4160,25 @@ private final class RecordingProcessCrashWatchdog: ProcessCrashWatchdogControlli
     func synchronizeAutomaticResume(
         _ intervalsByProcess: [ProcessIdentity: TimeInterval]
     ) async throws {
-        withLock {
+        try withLock {
+            guard Set(intervalsByProcess.keys).isSubset(of: trackedProcesses) else {
+                throw RecordingWatchdogError.unavailable
+            }
             automaticResumeProcesses = Set(intervalsByProcess.keys)
             automaticResumeIntervals = intervalsByProcess
         }
     }
 
-    func synchronize(_ processes: Set<ProcessIdentity>) async throws {
+    func synchronize(_ processes: Set<ProcessIdentity>) async throws -> Set<ProcessIdentity> {
         withLock {
             synchronizationCalls += 1
-            trackedProcesses = processes
-            automaticResumeProcesses.formIntersection(processes)
+            let stale = processes.intersection(staleProcesses)
+            trackedProcesses = processes.subtracting(stale)
+            automaticResumeProcesses.formIntersection(trackedProcesses)
             automaticResumeIntervals = automaticResumeIntervals.filter {
-                processes.contains($0.key)
+                trackedProcesses.contains($0.key)
             }
+            return stale
         }
     }
 
