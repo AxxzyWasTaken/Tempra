@@ -113,7 +113,7 @@ private actor NoopCoordinatorCrashWatchdog: ProcessCrashWatchdogControlling {
         _ intervalsByProcess: [ProcessIdentity: TimeInterval]
     ) async throws {}
 
-    func synchronize(_ processes: Set<ProcessIdentity>) async throws {}
+    func synchronize(_ processes: Set<ProcessIdentity>) async throws -> Set<ProcessIdentity> { [] }
 
     func disarm() async {}
 }

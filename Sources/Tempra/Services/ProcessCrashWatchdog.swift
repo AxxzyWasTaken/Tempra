@@ -11,7 +11,7 @@ protocol ProcessCrashWatchdogControlling: Sendable {
     func synchronizeAutomaticResume(
         _ intervalsByProcess: [ProcessIdentity: TimeInterval]
     ) async throws
-    func synchronize(_ processes: Set<ProcessIdentity>) async throws
+    func synchronize(_ processes: Set<ProcessIdentity>) async throws -> Set<ProcessIdentity>
     func disarm() async
 }
 
@@ -49,7 +49,7 @@ actor ProcessCrashWatchdog: ProcessCrashWatchdogControlling {
         try await guardian.synchronizeAutomaticResume(intervalsByProcess)
     }
 
-    func synchronize(_ processes: Set<ProcessIdentity>) async throws {
+    func synchronize(_ processes: Set<ProcessIdentity>) async throws -> Set<ProcessIdentity> {
         try await guardian.synchronize(processes)
     }
 
